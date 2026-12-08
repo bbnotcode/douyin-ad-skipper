@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "抖音网页版社区片段助手",
-  "version": "0.9.2",
+  "version": "0.9.3",
   "background": { "service_worker": "storage-worker.js" },
   "description": "标记、预览和跳过抖音网页版普通作品中的社区时间片段。",
   "icons": {
