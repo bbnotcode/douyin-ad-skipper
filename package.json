@@ -1,7 +1,7 @@
 {
   "name": "douyin-segment-extension-checks",
   "private": true,
-  "version": "0.9.2",
+  "version": "0.9.3",
   "scripts": { "test:e2e": "node scripts/test-real-extension.mjs" },
   "devDependencies": { "playwright": "1.64.0" }
 }

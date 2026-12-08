@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root=fileURLToPath(new URL('../',import.meta.url));
+const {version}=JSON.parse(await readFile(join(root,'manifest.json'),'utf8'));
 const profile=await mkdtemp(join(tmpdir(),'douyin-extension-e2e-'));
 const videoId='7669344658548047311';
 const fixture=`<!doctype html><html><body><main data-aweme-id="${videoId}" style="position:relative;width:900px;height:620px"><video muted preload="auto" src="/fixture.wav" style="width:800px;height:480px"></video><xg-progress style="display:block;height:10px;width:800px"></xg-progress><xg-right-grid style="display:flex"><span class="xgplayer-playclarity-setting">1080P</span></xg-right-grid></main></body></html>`;
@@ -30,7 +31,7 @@ try {
   },{videoId});
   const options=await context.newPage();options.on('pageerror',error=>errors.push(error.message));
   await options.goto(`chrome-extension://${extensionId}/options.html#segments`);
-  await options.waitForFunction(()=>document.querySelector('#sidebarVersion').textContent.includes('0.9.2'));
+  await options.waitForFunction(version=>document.querySelector('#sidebarVersion').textContent.includes(version),version);
   const one=await context.newPage(),two=await context.newPage();
   for(const page of [one,two]){
     page.on('pageerror',error=>errors.push(error.message));
