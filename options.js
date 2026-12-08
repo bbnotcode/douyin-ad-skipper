@@ -1,11 +1,16 @@
 const DEFAULT_COMMUNITY_API='https://douyin-ad-skipper-api.douyin-skip-community.workers.dev';
 const CATEGORY_LABELS={sponsor:'赞助/广告',selfpromo:'自我推广',interaction:'互动提醒'};
+const { fetchWithTimeout, notifyVideoChanged } = globalThis.DouyinCommunityClient;
 const DEFAULTS = { enabled:true, skipLocalSegments:true, showToast:true, debug:false, shortcutsEnabled:true, shortcutCreate:'Alt+KeyZ', shortcutCancel:'Alt+KeyX', shortcutSubmit:'Alt+Enter', skippedCount:0, localSegments:{}, communityEnabled:false, communityConsentGranted:false, communityConsentPrompted:false, communityApiBase:DEFAULT_COMMUNITY_API, categoryModeSponsor:'auto', categoryModeSelfpromo:'manual', categoryModeInteraction:'manual', communityClientId:'' };
 let state = { ...DEFAULTS };
+DouyinStorage.onSaved((drafts,error)=>{state.localSegments=drafts;if(error)toast(error);});
 let capturingShortcut='';
 let communitySegments = [];
 let communityStats = { submittedCount:0, contributedSeconds:0, skipCount:0, helpedPeople:0, secondsSaved:0, receivedUpvotes:0, receivedDownvotes:0, disputedCount:0 };
 let editingCommunitySegmentId='';
+let contributionCursor = '';
+let contributionsLoading = false;
+let contributionRefreshQueued = false;
 
 const $ = (selector) => document.querySelector(selector);
 const escapeHtml = (value='') => String(value).replace(/[&<>'"]/g, (char) => ({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[char]));
@@ -105,22 +110,29 @@ function renderSegments() {
 }
 
 async function getContributorId() {
-  const synced=await chrome.storage.sync.get({communityContributorId:''});
-  if(/^[0-9a-f-]{16,64}$/i.test(synced.communityContributorId))return synced.communityContributorId;
-  const legacy=await chrome.storage.local.get({communityClientId:''});
-  const id=/^[0-9a-f-]{16,64}$/i.test(legacy.communityClientId)?legacy.communityClientId:crypto.randomUUID();
-  await chrome.storage.sync.set({communityContributorId:id});
-  await chrome.storage.local.remove('communityClientId');
-  return id;
-}
+    return await DouyinStorage.request('identity');
+  }
 
-async function fetchMyContributions() {
+async function fetchMyContributions(append = false, refreshAfterCurrent = false) {
   if(!state.communityConsentGranted||!state.communityEnabled||!state.communityApiBase||!state.communityClientId)return;
+  if (contributionsLoading) {
+    if (refreshAfterCurrent) contributionRefreshQueued = true;
+    return false;
+  }
+  contributionsLoading = true;
+  $('#refreshContributions').disabled = true;
+  $('#loadMoreContributions').disabled = true;
+  $('#contributionLoadStatus').textContent = '正在加载投稿…';
   try{
-    const response=await fetch(`${new URL(state.communityApiBase).origin}/v1/me/segments?apiVersion=2`,{headers:{Accept:'application/json','X-Client-ID':state.communityClientId}});
+    const query = new URLSearchParams({ apiVersion:'2', limit:'50' });
+    if (append && contributionCursor) query.set('cursor', contributionCursor);
+    const response=await fetchWithTimeout(`${new URL(state.communityApiBase).origin}/v1/me/segments?${query}`,{headers:{Accept:'application/json','X-Client-ID':state.communityClientId}});
     if(!response.ok)throw new Error(`HTTP ${response.status}`);
     const payload=await response.json();
-    communitySegments=Array.isArray(payload.segments)?payload.segments.map((segment)=>({...segment,storageSource:'community',submissionStatus:'submitted'})):[];
+    const incoming=Array.isArray(payload.segments)?payload.segments.map((segment)=>({...segment,storageSource:'community',submissionStatus:'submitted'})):[];
+    communitySegments = [...new Map([...(append ? communitySegments : []), ...incoming].map((segment)=>[segment.id,segment])).values()];
+    contributionCursor = typeof payload.nextCursor === 'string' ? payload.nextCursor : '';
+    $('#loadMoreContributions').hidden = !contributionCursor;
     communityStats={submittedCount:Number(payload.stats?.submittedCount||0),contributedSeconds:Number(payload.stats?.contributedSeconds||0),skipCount:Number(payload.stats?.skipCount||0),helpedPeople:Number(payload.stats?.helpedPeople||0),secondsSaved:Number(payload.stats?.secondsSaved||0),receivedUpvotes:Number(payload.stats?.receivedUpvotes||0),receivedDownvotes:Number(payload.stats?.receivedDownvotes||0),disputedCount:Number(payload.stats?.disputedCount||0)};
     const remoteIds=new Set(communitySegments.map((item)=>item.id));
     const remoteTimes=new Set(communitySegments.map((item)=>`${item.videoId}:${Number(item.start).toFixed(3)}:${Number(item.end).toFixed(3)}`));
@@ -132,9 +144,22 @@ async function fetchMyContributions() {
       });
       if(kept.length)localSegments[videoId]=kept;
     }
-    if(changed){state.localSegments=localSegments;await chrome.storage.local.set({localSegments})}
+    if(changed){state.localSegments=localSegments;await DouyinStorage.saveDrafts(localSegments)}
     renderOverview();renderSegments();renderContributions();
-  }catch(error){console.error('[抖音社区片段助手] 获取我的社区片段失败',error)}
+    $('#contributionLoadStatus').textContent = `已加载 ${communitySegments.length} / ${communityStats.submittedCount} 个投稿`;
+    return true;
+  }catch(error){
+    $('#contributionLoadStatus').textContent = `${error instanceof Error ? error.message : '加载失败'}，可点击刷新重试；已加载内容仍保留。`;
+    return false;
+  }finally{
+    contributionsLoading = false;
+    $('#refreshContributions').disabled = false;
+    $('#loadMoreContributions').disabled = false;
+    if (contributionRefreshQueued) {
+      contributionRefreshQueued = false;
+      void fetchMyContributions();
+    }
+  }
 }
 
 async function communityFailureMessage(response,fallback) {
@@ -160,11 +185,13 @@ async function saveCloudEdit() {
   if(!Number.isFinite(start)||!Number.isFinite(end)||start<0||end<=start+0.2||end-start>600||!CATEGORY_LABELS[category]){toast('时间或分类无效');return false}
   const button=$('#saveCloudEdit');button.disabled=true;button.textContent='保存中…';
   try {
-    const response=await fetch(`${DEFAULT_COMMUNITY_API}/v1/me/segments/${encodeURIComponent(segment.id)}`,{
+    const response=await fetchWithTimeout(`${DEFAULT_COMMUNITY_API}/v1/me/segments/${encodeURIComponent(segment.id)}`,{
       method:'PATCH',headers:{'Content-Type':'application/json','X-Client-ID':state.communityClientId},body:JSON.stringify({start,end,category}),
     });
     if(!response.ok)throw new Error(await communityFailureMessage(response,'云端片段修改失败'));
-    $('#cloudEditDialog').close();await fetchMyContributions();toast('云端片段已修改，旧反馈已重置');return true;
+    const payload = await response.json();
+    await notifyVideoChanged(segment.videoId, segment.id, payload.segment);
+    $('#cloudEditDialog').close();await fetchMyContributions(false,true);toast('云端片段已修改，旧反馈已重置');return true;
   } catch(error){toast(error instanceof Error?error.message:'云端片段修改失败');return false}
   finally{button.disabled=false;button.textContent='保存修改'}
 }
@@ -173,16 +200,17 @@ async function withdrawCloudSegment(segmentId) {
   const segment=communitySegments.find((item)=>item.id===segmentId);if(!segment)return;
   if(!confirm(`确定撤回 ${formatTime(segment.start)}–${formatTime(segment.end)} 的云端片段吗？撤回后其他用户将不再收到它。`))return;
   try {
-    const response=await fetch(`${DEFAULT_COMMUNITY_API}/v1/me/segments/${encodeURIComponent(segment.id)}`,{method:'DELETE',headers:{'X-Client-ID':state.communityClientId}});
+    const response=await fetchWithTimeout(`${DEFAULT_COMMUNITY_API}/v1/me/segments/${encodeURIComponent(segment.id)}`,{method:'DELETE',headers:{'X-Client-ID':state.communityClientId}});
     if(!response.ok)throw new Error(await communityFailureMessage(response,'云端片段撤回失败'));
-    await fetchMyContributions();toast('云端片段已撤回');
+    await notifyVideoChanged(segment.videoId, segment.id);
+    await fetchMyContributions(false,true);toast('云端片段已撤回');
   } catch(error){toast(error instanceof Error?error.message:'云端片段撤回失败')}
 }
 
 async function deleteSegment(videoId,index) {
   const localSegments = {...state.localSegments}; const segments = [...(localSegments[videoId]||[])]; segments.splice(index,1);
   if (segments.length) localSegments[videoId]=segments; else delete localSegments[videoId];
-  state.localSegments=localSegments; await chrome.storage.local.set({localSegments}); renderOverview(); renderSegments(); toast('片段已删除');
+  state.localSegments=localSegments; await DouyinStorage.saveDrafts(localSegments); renderOverview(); renderSegments(); toast('片段已删除');
 }
 
 function parseTimeInput(value) {
@@ -200,16 +228,19 @@ async function editSegment(videoId,index) {
   const end=parseTimeInput(endInput);if(!Number.isFinite(end))return toast('结束时间格式不正确');
   if(start<0||end<=start+0.2||end-start>600)return toast('时间范围无效，片段最长 10 分钟');
   const localSegments={...state.localSegments};const segments=[...(localSegments[videoId]||[])];
-  segments[index]={...current,start,end,previewed:false,createdAt:Date.now()};segments.sort((a,b)=>a.start-b.start);localSegments[videoId]=segments;
-  state.localSegments=localSegments;await chrome.storage.local.set({localSegments});renderOverview();renderSegments();toast('时间已修改，请回到播放器重新预览');
+  segments[index]={...current,start,end,previewed:false,createdAt:Date.now()};
+  delete segments[index].submissionRequestId;
+  segments.sort((a,b)=>a.start-b.start);localSegments[videoId]=segments;
+  state.localSegments=localSegments;await DouyinStorage.saveDrafts(localSegments);renderOverview();renderSegments();toast('时间已修改，请回到播放器重新预览');
 }
 
 async function updateLocalSegment(videoId,index,changes,message) {
   const localSegments={...state.localSegments};const segments=[...(localSegments[videoId]||[])];const current=segments[index];if(!current)return;
   const next={...current,...changes,previewed:false};
+  delete next.submissionRequestId;
   if(next.start<0||next.end<=next.start+0.2||next.end-next.start>600)return toast('调整后的时间范围无效');
   segments[index]=next;segments.sort((a,b)=>a.start-b.start);localSegments[videoId]=segments;state.localSegments=localSegments;
-  await chrome.storage.local.set({localSegments});renderOverview();renderSegments();toast(message);
+  await DouyinStorage.saveDrafts(localSegments);renderOverview();renderSegments();toast(message);
 }
 
 async function adjustSegment(videoId,index,field,delta) {
@@ -232,17 +263,22 @@ async function uploadSegment(videoId,index) {
   if (!segment || !isPending(segment)) return true;
   if (!isUploadReady(segment)){toast('请先在播放器完成片段预览');return false}
   try {
-    const response=await fetch(`${new URL(state.communityApiBase).origin}/v1/segments`,{
+    if (!segment.submissionRequestId) {
+      segment.submissionRequestId = crypto.randomUUID();
+      await DouyinStorage.saveDrafts(state.localSegments);
+    }
+    const response=await fetchWithTimeout(`${new URL(state.communityApiBase).origin}/v1/segments`,{
       method:'POST',
       headers:{'Content-Type':'application/json','X-Client-ID':state.communityClientId},
-      body:JSON.stringify({videoId,start:Number(segment.start),end:Number(segment.end),category:segment.category||'sponsor',clientRequestId:crypto.randomUUID()}),
+      body:JSON.stringify({videoId,start:Number(segment.start),end:Number(segment.end),category:segment.category||'sponsor',clientRequestId:segment.submissionRequestId}),
     });
     if(!response.ok) throw new Error(`HTTP ${response.status}`);
-    await response.json();
-    const localSegments={...state.localSegments};const segments=[...(localSegments[videoId]||[])];segments.splice(index,1);
+    const payload = await response.json();
+    const localSegments={...state.localSegments};const segments=(localSegments[videoId]||[]).filter(item=>!(item.submissionRequestId===segment.submissionRequestId&&item.start===segment.start&&item.end===segment.end&&item.category===segment.category));
     if(segments.length)localSegments[videoId]=segments;else delete localSegments[videoId];
-    state.localSegments=localSegments;await chrome.storage.local.set({localSegments});
-    await fetchMyContributions();
+    state.localSegments=localSegments;await DouyinStorage.saveDrafts(localSegments);
+    await notifyVideoChanged(videoId, payload.segment?.id, payload.segment);
+    await fetchMyContributions(false,true);
     return true;
   } catch(error) {
     console.error('[抖音社区片段助手] 上传社区失败',error);
@@ -276,26 +312,44 @@ async function importData(file) {
     const payload=JSON.parse(await file.text());
     if(payload.format!=='douyin-ad-skipper-backup'||!payload.localSegments||typeof payload.localSegments!=='object'||Array.isArray(payload.localSegments))throw new Error('invalid');
     const entries=Object.entries(payload.localSegments);if(entries.length>1000)throw new Error('too_many');
-    const merged={...state.localSegments};let total=0;
+    const merged={...state.localSegments};let total=0,added=0,duplicates=0;
     for(const [id,segments] of entries){
       if(!/^\d{10,24}$/.test(id)||!Array.isArray(segments))throw new Error('invalid_segment');
       const valid=segments.map((item)=>normalizeImportedSegment(item,id));total+=valid.length;if(total>10000)throw new Error('too_many');
-      merged[id]=[...(merged[id]||[]),...valid].sort((a,b)=>a.start-b.start);
+      const result=mergeImportedSegments(merged[id]||[],valid);
+      merged[id]=result.segments;added+=result.added;duplicates+=result.duplicates;
     }
     const allowedSettings=['enabled','skipLocalSegments','showToast','debug','shortcutsEnabled','shortcutCreate','shortcutCancel','shortcutSubmit','categoryModeSponsor','categoryModeSelfpromo','categoryModeInteraction'];
     const importedSettings=Object.fromEntries(Object.entries(payload.settings||{}).filter(([key])=>allowedSettings.includes(key)));
     for(const key of ['enabled','skipLocalSegments','showToast','debug','shortcutsEnabled'])if(key in importedSettings)importedSettings[key]=importedSettings[key]===true;
     for(const key of ['categoryModeSponsor','categoryModeSelfpromo','categoryModeInteraction'])if(key in importedSettings&&!['auto','manual','disabled'].includes(importedSettings[key]))delete importedSettings[key];
     for(const key of ['shortcutCreate','shortcutCancel','shortcutSubmit'])if(key in importedSettings&&!/^(?:(?:Ctrl|Alt|Shift|Meta)\+)+(?:Key[A-Z]|Digit\d|Enter|Space|Arrow(?:Up|Down|Left|Right))$/.test(String(importedSettings[key])))delete importedSettings[key];
-    const update={...importedSettings,localSegments:merged};await chrome.storage.local.set(update);state={...state,...update};syncSettings();renderOverview();renderSegments();toast('备份已导入');
-  } catch { toast('无法导入：文件格式不正确或数据过大'); }
+    if(Object.values(merged).reduce((sum,items)=>sum+items.length,0)>10000)throw new Error('too_many');
+    const saved=await DouyinStorage.saveDrafts(merged);await chrome.storage.local.set(importedSettings);state={...state,...importedSettings,localSegments:saved};syncSettings();renderOverview();renderSegments();toast(`导入完成：新增 ${added} 段，跳过 ${duplicates} 个重复片段`);
+  } catch(error) { toast(/另一页面修改/.test(error.message)?error.message:'无法导入：文件格式不正确或数据过大'); }
+}
+
+function mergeImportedSegments(existing,incoming){
+  const fingerprint=(item)=>`${Number(item.start)}:${Number(item.end)}:${item.category||'sponsor'}`;
+  const seen=new Set(existing.map(fingerprint));
+  const creationIds=new Set(existing.map(item=>item.createdAt));
+  const segments=[...existing];let added=0,duplicates=0;
+  for(const item of incoming){
+    const id=fingerprint(item);if(seen.has(id)){duplicates++;continue;}
+    const next={...item};
+    if(creationIds.has(next.createdAt))next.createdAt=Date.now();
+    while(creationIds.has(next.createdAt))next.createdAt++;
+    creationIds.add(next.createdAt);seen.add(id);segments.push(next);added++;
+  }
+  segments.sort((a,b)=>a.start-b.start);
+  return {segments,added,duplicates};
 }
 
 function normalizeImportedSegment(item,videoId){
   if(!item||typeof item!=='object')throw new Error('invalid_segment');
   const start=Number(item.start),end=Number(item.end),category=item.category||'sponsor';
   if(!Number.isFinite(start)||!Number.isFinite(end)||start<0||end<=start||end-start>600||!CATEGORY_LABELS[category])throw new Error('invalid_segment');
-  return {start,end,category,createdAt:Number.isFinite(Number(item.createdAt))?Number(item.createdAt):Date.now(),submissionStatus:item.submissionStatus==='submitted'?'submitted':'pending',previewed:item.previewed===true,title:String(item.title||`抖音作品 ${videoId}`).slice(0,300),author:String(item.author||'').slice(0,100),url:`https://www.douyin.com/video/${videoId}`};
+  return {start,end,category,createdAt:Number.isSafeInteger(Number(item.createdAt))&&Number(item.createdAt)>=0?Number(item.createdAt):Date.now(),submissionStatus:item.submissionStatus==='submitted'?'submitted':'pending',previewed:item.previewed===true,title:String(item.title||`抖音作品 ${videoId}`).slice(0,300),author:String(item.author||'').slice(0,100),url:`https://www.douyin.com/video/${videoId}`};
 }
 
 function syncSettings() {
@@ -398,13 +452,14 @@ $('#contributionList').addEventListener('click',(event)=>{
   const withdraw=event.target.closest('.withdraw-cloud-button');if(withdraw)void withdrawCloudSegment(withdraw.dataset.communityId);
 });
 $('#refreshContributions').addEventListener('click',()=>{void fetchMyContributions()});
+$('#loadMoreContributions').addEventListener('click',()=>{void fetchMyContributions(true)});
 $('#cloudEditForm').addEventListener('submit',(event)=>{event.preventDefault();void saveCloudEdit()});
 document.querySelectorAll('[data-dialog-close]').forEach((button)=>button.addEventListener('click',()=>$('#cloudEditDialog').close()));
 $('#uploadAllSegments').addEventListener('click',uploadAllPending);
 $('#exportData').addEventListener('click',exportData);
 $('#importData').addEventListener('click',()=>$('#importFile').click());
 $('#importFile').addEventListener('change',(event)=>{if(event.target.files[0])importData(event.target.files[0]);event.target.value=''});
-$('#clearSegments').addEventListener('click',async()=>{if(confirm('确定清空所有本地片段吗？此操作无法撤销。')){state.localSegments={};await chrome.storage.local.set({localSegments:{}});renderOverview();renderSegments();toast('本地片段已清空')}});
+$('#clearSegments').addEventListener('click',async()=>{if(confirm('确定清空所有本地片段吗？此操作无法撤销。')){await DouyinStorage.saveDrafts({});renderOverview();renderSegments();toast('本地片段已清空')}});
 
-(async()=>{const stored=await chrome.storage.local.get(null);state={...DEFAULTS,...stored};if(!Object.hasOwn(stored,'categoryModeSponsor')){const legacyMode=['auto','manual','disabled'].includes(stored.communitySkipMode)?stored.communitySkipMode:'auto';const categoryModes={categoryModeSponsor:legacyMode,categoryModeSelfpromo:legacyMode,categoryModeInteraction:legacyMode};state={...state,...categoryModes};await chrome.storage.local.set(categoryModes)}const migration={communityApiBase:DEFAULT_COMMUNITY_API};if(!Object.hasOwn(stored,'communityConsentPrompted'))Object.assign(migration,{communityConsentPrompted:false,communityConsentGranted:false,communityEnabled:false});else if(!state.communityConsentGranted&&state.communityEnabled)migration.communityEnabled=false;Object.assign(state,migration);await chrome.storage.local.set(migration);await chrome.storage.local.remove(['communitySkipMode','communityAutoSkipTrusted','skipLabeledAds']);if(state.communityConsentGranted)state.communityClientId=await getContributorId();const version=chrome.runtime.getManifest().version;$('#extensionVersion').textContent=`版本 ${version}`;$('#sidebarVersion').textContent=`社区片段助手 · v${version}`;syncSettings();renderOverview();renderSegments();renderContributions();showPage(location.hash.slice(1)||'overview');if(state.communityConsentGranted&&state.communityEnabled)await fetchMyContributions()})();
-chrome.storage.onChanged.addListener((changes,area)=>{if(area!=='local')return;for(const [key,change] of Object.entries(changes))state[key]=change.newValue;syncSettings();renderOverview()});
+(async()=>{const stored=await chrome.storage.local.get(null);DouyinStorage.observeDrafts(stored.localSegments);state={...DEFAULTS,...stored};if(!Object.hasOwn(stored,'categoryModeSponsor')){const legacyMode=['auto','manual','disabled'].includes(stored.communitySkipMode)?stored.communitySkipMode:'auto';const categoryModes={categoryModeSponsor:legacyMode,categoryModeSelfpromo:legacyMode,categoryModeInteraction:legacyMode};state={...state,...categoryModes};await chrome.storage.local.set(categoryModes)}const migration={communityApiBase:DEFAULT_COMMUNITY_API};if(!Object.hasOwn(stored,'communityConsentPrompted'))Object.assign(migration,{communityConsentPrompted:false,communityConsentGranted:false,communityEnabled:false});else if(!state.communityConsentGranted&&state.communityEnabled)migration.communityEnabled=false;Object.assign(state,migration);await chrome.storage.local.set(migration);await chrome.storage.local.remove(['communitySkipMode','communityAutoSkipTrusted','skipLabeledAds']);if(state.communityConsentGranted)state.communityClientId=await getContributorId();const version=chrome.runtime.getManifest().version;$('#extensionVersion').textContent=`版本 ${version}`;$('#sidebarVersion').textContent=`社区片段助手 · v${version}`;syncSettings();renderOverview();renderSegments();renderContributions();showPage(location.hash.slice(1)||'overview');if(state.communityConsentGranted&&state.communityEnabled)await fetchMyContributions()})();
+chrome.storage.onChanged.addListener((changes,area)=>{if(area!=='local')return;if(changes.localSegments)DouyinStorage.observeDrafts(changes.localSegments.newValue);for(const [key,change] of Object.entries(changes))state[key]=change.newValue;syncSettings();renderOverview();if(changes.localSegments)renderSegments()});

@@ -4,6 +4,8 @@ Cloudflare Workers + D1 的社区片段 API。新片段提交成功后立即成�
 
 ## 本地运行
 
+默认使用本地 D1；线上操作必须明确指定 `--remote`。不要为本地开发设置 `remote: true`。配置中的数据库 ID 只标识部署目标，不是密钥；自建服务请换成自己的数据库 ID。
+
 ```bash
 npm install
 cp .dev.vars.example .dev.vars

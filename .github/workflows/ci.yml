@@ -17,16 +17,29 @@ jobs:
         with:
           node-version: 22
           cache: npm
-          cache-dependency-path: server/package-lock.json
+          cache-dependency-path: |
+            server/package-lock.json
+            package-lock.json
       - name: Validate extension
         run: |
           node --check content.js
           node --check player-adapter.js
+          node --check community-client.js
+          node --check storage-worker.js
+          node --check storage-client.js
           node --check popup.js
           node --check options.js
           node scripts/validate-extension.mjs
           node scripts/test-extension-logic.mjs
           node scripts/test-player-adapter.mjs
+          node scripts/test-community-client.mjs
+          node scripts/test-storage-lifecycle.mjs
+          node scripts/test-import-merge.mjs
+      - name: Test loaded Chrome extension
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium --no-shell
+          npm run test:e2e
       - name: Install Worker dependencies
         working-directory: server
         run: npm ci

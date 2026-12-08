@@ -1,8 +1,55 @@
 (() => {
   'use strict';
 
+  let stopped = false;
+  const timers = new Set();
+  const frames = new Set();
+  const lifecycle = new AbortController();
+  const clearInterval = (id) => { globalThis.clearInterval(id); timers.delete(id); };
+  const clearTimeout = (id) => { globalThis.clearTimeout(id); timers.delete(id); };
+  function contextAlive() {
+    if (stopped) return false;
+    try { if (chrome.runtime.id) return true; } catch {}
+    teardown();
+    return false;
+  }
+  function guarded(callback) {
+    return async (...args) => {
+      if (!contextAlive()) return;
+      try { await callback(...args); }
+      catch (error) {
+        if (!contextAlive() || /Extension context invalidated/i.test(error.message || '')) teardown();
+        else console.warn('[片段助手]', error.message || error);
+      }
+    };
+  }
+  const setInterval = (callback, delay) => { const id = globalThis.setInterval(guarded(callback), delay); timers.add(id); return id; };
+  const setTimeout = (callback, delay) => {
+    const id = globalThis.setTimeout((...args) => { timers.delete(id); void guarded(callback)(...args); }, delay);
+    timers.add(id); return id;
+  };
+  const requestAnimationFrame = (callback) => {
+    const id = globalThis.requestAnimationFrame((time) => { frames.delete(id); void guarded(callback)(time); });
+    frames.add(id); return id;
+  };
+  function teardown() {
+    if (stopped) return;
+    stopped = true;
+    lifecycle.abort();
+    activePreviewEvents?.abort();
+    observer.disconnect();
+    for (const id of timers) { globalThis.clearTimeout(id); globalThis.clearInterval(id); }
+    timers.clear();
+    for (const id of frames) globalThis.cancelAnimationFrame(id);
+    frames.clear();
+    DouyinCommunityClient.dispose();
+    try { chrome.storage.onChanged.removeListener(handleStorageChanged); } catch {}
+    document.querySelectorAll('.das-player-controls, .das-preview-bar, .das-submission-menu, #das-toast').forEach((node) => node.remove());
+  }
+
   const DEFAULT_COMMUNITY_API = 'https://douyin-ad-skipper-api.douyin-skip-community.workers.dev';
   const adapter = globalThis.DouyinSegmentAdapter;
+  const { fetchWithTimeout, notifyVideoChanged } = globalThis.DouyinCommunityClient;
   const DEFAULTS = {
     enabled: true,
     skipLocalSegments: true,
@@ -31,6 +78,13 @@
   let manualNoticeKey = '';
   let diagnosticFingerprint = '';
   let diagnosticWrittenAt = 0;
+  let activePreviewTimer = null;
+  let activePreviewEvents = null;
+  let submissionReturnFocus = null;
+  DouyinStorage.onSaved((drafts, error) => {
+    settings.localSegments = drafts;
+    if (error && !stopped) showRequiredToast(error);
+  });
   const skipSuppressedUntil = new Map();
   const communityCache = new Map();
   const COMMUNITY_CACHE_MS = 10 * 60 * 1000;
@@ -163,6 +217,7 @@
         end: Math.max(previous.end, segment.end),
         createdAt: Date.now(),
         previewed: false,
+        submissionRequestId: undefined,
       };
     }
     return merged;
@@ -207,18 +262,17 @@
     const now = Date.now();
     if (cached?.loading || Number(cached?.retryAt || 0) > now) return;
     if (cached?.loadedAt && now - cached.loadedAt < COMMUNITY_CACHE_MS) return;
-    setCommunityCache(videoId, { ...cached, segments: cached?.segments || [], loading: true });
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 4000);
+    const loadingEntry = { ...cached, segments: cached?.segments || [], loading: true };
+    setCommunityCache(videoId, loadingEntry);
     try {
       const videoHash = await sha256Hex(videoId);
-      const response = await fetch(`${apiBase}/v1/videos/by-hash/${videoHash}/segments`, {
+      const response = await fetchWithTimeout(`${apiBase}/v1/videos/by-hash/${videoHash}/segments`, {
         headers: { Accept: 'application/json', 'X-Client-ID': settings.communityClientId },
         cache: 'no-store',
-        signal: controller.signal,
-      });
+      }, 4000);
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const payload = await response.json();
+      if (communityCache.get(videoId) !== loadingEntry || !settings.communityConsentGranted || !settings.communityEnabled) return;
       const segments = Array.isArray(payload.segments) ? payload.segments
         .filter((item) => CATEGORY_LABELS[item.category] && Number.isFinite(item.start) && Number.isFinite(item.end) && item.end > item.start)
         .map((item) => ({ start: item.start, end: item.end, category:item.category, source: 'community', id: item.id, status: item.status, ownedByMe: item.ownedByMe === true, clusterSize:Math.max(1,Number(item.clusterSize||1)) })) : [];
@@ -226,6 +280,7 @@
       renderPreviewBar();
       log('已加载社区片段', videoId, segments.length);
     } catch (error) {
+      if (communityCache.get(videoId) !== loadingEntry) return;
       const failureCount = Number(cached?.failureCount || 0) + 1;
       const retryDelay = communityRetryDelay(failureCount);
       setCommunityCache(videoId, {
@@ -235,8 +290,6 @@
         segments: cached?.segments || [],
       });
       log('社区片段查询失败，继续使用本地数据', error);
-    } finally {
-      clearTimeout(timer);
     }
   }
 
@@ -256,6 +309,7 @@
   }
 
   function displayToast(message, actions = [], required = false, persistent = false) {
+    if (stopped) return;
     if (!required && !settings.showToast && actions.length === 0) return;
     let toast = document.getElementById('das-toast');
     if (!toast) {
@@ -349,8 +403,7 @@
   }
 
   async function recordSkip(change = 1) {
-    settings.skippedCount = Math.max(0, Number(settings.skippedCount || 0) + change);
-    await chrome.storage.local.set({ skippedCount: settings.skippedCount, lastSkippedAt: Date.now() });
+    settings.skippedCount = await DouyinStorage.request('skip', { change });
   }
 
   const CONTROL_ICONS = {
@@ -366,6 +419,7 @@
   }
 
   function renderPlayerControls() {
+    if (stopped) return;
     document.querySelectorAll('.das-player-controls').forEach((controls) => {
       controls.classList.toggle('das-is-creating', draftStart !== null);
       const video = getActiveVideo();
@@ -377,6 +431,7 @@
   }
 
   function ensurePlayerControls() {
+    if (stopped) return;
     const video = getActiveVideo();
     if (!video) {
       writeAdapterDiagnostic('no-visible-video');
@@ -415,7 +470,7 @@
   }
 
   function schedulePlayerControls() {
-    if (mountScheduled) return;
+    if (stopped || mountScheduled || document.hidden) return;
     mountScheduled = true;
     requestAnimationFrame(() => {
       mountScheduled = false;
@@ -424,6 +479,7 @@
   }
 
   function handleShortcut(event) {
+    if (event.target.closest?.('.das-submission-menu')) return;
     if (!settings.shortcutsEnabled || event.repeat) return;
     const target = event.target;
     if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target?.isContentEditable) return;
@@ -476,7 +532,7 @@
       const segments = mergeOverlappingDrafts([...currentSegments(video), { start: savedStart, end, category:'sponsor', createdAt: Date.now(), submissionStatus: 'pending', previewed:false, ...metadata }]);
       const localSegments = { ...(settings.localSegments || {}), [videoId]: segments };
       settings.localSegments = localSegments;
-      await chrome.storage.local.set({ localSegments });
+      await DouyinStorage.saveDrafts(localSegments);
       cancelDraft();
       renderPlayerControls();
       renderPreviewBar();
@@ -505,15 +561,19 @@
     const [removed] = segments.splice(index, 1);
     const localSegments = { ...(settings.localSegments || {}), [videoId]: segments };
     settings.localSegments = localSegments;
-    await chrome.storage.local.set({ localSegments });
+    await DouyinStorage.saveDrafts(localSegments);
     closeSubmissionMenu();
     renderPlayerControls();
     renderPreviewBar();
     showToast(`已删除未提交片段 · ${formatTime(removed.start)}–${formatTime(removed.end)}`);
   }
 
-  function closeSubmissionMenu() {
+  function closeSubmissionMenu(restoreFocus = true) {
+    clearInterval(activePreviewTimer);
+    activePreviewEvents?.abort();
+    activePreviewTimer = null;
     document.querySelectorAll('.das-submission-menu').forEach((menu) => menu.remove());
+    if (restoreFocus && submissionReturnFocus?.isConnected) submissionReturnFocus.focus({ preventScroll: true });
   }
 
   function openSubmissionMenu(video, videoId, expandedSegmentId = null) {
@@ -521,17 +581,24 @@
     if (!player) return;
     const existing = player.querySelector('.das-submission-menu');
     if (existing) {
-      existing.remove();
+      closeSubmissionMenu();
       return;
     }
-    closeSubmissionMenu();
+    const focused = document.activeElement;
+    if (focused && !focused.closest?.('.das-submission-menu')) submissionReturnFocus = focused;
+    if (!submissionReturnFocus?.isConnected || submissionReturnFocus === document.body) submissionReturnFocus = player.querySelector('[data-action="submit"]');
+    closeSubmissionMenu(false);
     const pending = currentSegments(video).filter((segment) => (segment.submissionStatus || 'pending') === 'pending');
     if (!pending.length) return;
     const menu = document.createElement('section');
     menu.className = 'das-submission-menu';
+    menu.setAttribute('role', 'dialog');
+    menu.setAttribute('aria-modal', 'false');
+    menu.setAttribute('aria-labelledby', 'das-submission-title');
+    menu.setAttribute('aria-describedby', 'das-submission-description');
     const allPreviewed = pending.every((item) => item.previewed === true);
-    menu.innerHTML = `<header><div><strong>提交社区片段</strong><small>${pending.length} 个待提交片段</small></div><button type="button" data-menu-action="close" aria-label="关闭">×</button></header>
-      <p>先微调时间并完整预览，确认片段边界准确后再提交。</p>
+    menu.innerHTML = `<header><div><strong id="das-submission-title">提交社区片段</strong><small>${pending.length} 个待提交片段</small></div><button type="button" data-menu-action="close" aria-label="关闭">×</button></header>
+      <p id="das-submission-description">先微调时间并完整预览，确认片段边界准确后再提交。按 Esc 可关闭。</p>
       <ol>${pending.map((item,index) => `<li>
         <div class="das-segment-summary"><span>${formatTime(item.start)} – ${formatTime(item.end)}</span><small>${item.previewed?'✓ 已预览':'尚未预览'}</small></div>
         <div class="das-segment-category"><select data-menu-action="category" data-preview-index="${index}" aria-label="片段分类"><option value="sponsor" ${(item.category||'sponsor')==='sponsor'?'selected':''}>赞助/广告</option><option value="selfpromo" ${item.category==='selfpromo'?'selected':''}>自我推广</option><option value="interaction" ${item.category==='interaction'?'selected':''}>互动提醒</option></select></div>
@@ -589,10 +656,16 @@
       const select=event.target.closest('select[data-menu-action="category"]');if(!select)return;
       const target=pending[Number(select.dataset.previewIndex)];if(!target||!CATEGORY_LABELS[select.value])return;
       const segments=[...(settings.localSegments?.[videoId]||[])];const stored=segments.find((item)=>item.createdAt===target.createdAt);
-      if(stored)stored.category=select.value;target.category=select.value;
-      settings.localSegments={...(settings.localSegments||{}),[videoId]:segments};await chrome.storage.local.set({localSegments:settings.localSegments});renderPreviewBar();
+      if(stored){stored.category=select.value;stored.previewed=false;delete stored.submissionRequestId}target.category=select.value;
+      target.previewed=false;
+      const submitButton=menu.querySelector('[data-menu-action="submit"]');
+      if(submitButton){submitButton.disabled=true;submitButton.textContent='请先预览全部'}
+      settings.localSegments={...(settings.localSegments||{}),[videoId]:segments};await DouyinStorage.saveDrafts(settings.localSegments);renderPreviewBar();
     });
     menu.addEventListener('keydown', (event) => {
+      event.stopPropagation();
+      if (event.key === 'Escape') { event.preventDefault(); closeSubmissionMenu(); return; }
+      if (event.target.matches?.('input, textarea, select') || event.target.isContentEditable) return;
       if (event.key !== ',' && event.key !== '.') return;
       event.preventDefault();
       stepVideoFrame(video, event.key === ',' ? -1 : 1);
@@ -637,7 +710,7 @@
     if (segments.length) localSegments[videoId] = segments;
     else delete localSegments[videoId];
     settings.localSegments = localSegments;
-    await chrome.storage.local.set({ localSegments });
+    await DouyinStorage.saveDrafts(localSegments);
     closeSubmissionMenu();
     if (segments.some((item) => (item.submissionStatus || 'pending') === 'pending')) openSubmissionMenu(video, videoId);
     renderPlayerControls();
@@ -659,8 +732,13 @@
     }
     target[field] = nextValue;
     target.previewed = false;
+    delete target.submissionRequestId;
+    // The menu keeps its own segment reference across storage change events.
+    segment[field] = nextValue;
+    segment.previewed = false;
+    delete segment.submissionRequestId;
     settings.localSegments = { ...(settings.localSegments || {}), [videoId]: segments };
-    await chrome.storage.local.set({ localSegments: settings.localSegments });
+    await DouyinStorage.saveDrafts(settings.localSegments);
     const menu = getVideoPlayer(video)?.querySelector('.das-submission-menu');
     const pending = currentSegments(video).filter((item) => (item.submissionStatus || 'pending') === 'pending');
     const pendingIndex = pending.findIndex((item) => item.createdAt === target.createdAt);
@@ -681,27 +759,65 @@
 
   async function previewPendingSegment(video, videoId, segment) {
     if (!segment) return;
+    clearInterval(activePreviewTimer);
+    activePreviewEvents?.abort();
+    const draft = settings.localSegments?.[videoId]?.find((item) => item.createdAt === segment.createdAt);
+    if (draft?.previewed) {
+      draft.previewed = false;
+      segment.previewed = false;
+      await DouyinStorage.saveDrafts(settings.localSegments);
+    }
     video.currentTime = Math.max(0, segment.start - 2);
     try { await video.play(); } catch {}
     showToast(`正在预览 ${formatTime(segment.start)}–${formatTime(segment.end)}`);
     const startedAt = Date.now();
+    let lastProgressAt = startedAt;
+    let previousTime = video.currentTime;
+    let previousWallTime = startedAt;
+    let covered = 0;
+    let jumped = false;
+    const previewEvents = new AbortController();
+    activePreviewEvents = previewEvents;
+    const initialTime = video.currentTime;
+    video.addEventListener('seeking', () => {
+      if (Math.abs(video.currentTime - initialTime) > 0.01) jumped = true;
+    }, { signal: previewEvents.signal });
+    const maxPreviewMs = ((segment.end - segment.start) / Math.max(0.25, video.playbackRate || 1) + 120) * 1000;
     const timer = setInterval(async () => {
-      if (extractVideoId(video) !== videoId || Date.now() - startedAt > 15000) {
+      const now = Date.now();
+      const delta = video.currentTime - previousTime;
+      const allowed = (now - previousWallTime) / 1000 * Math.max(0.25, video.playbackRate || 1) + 0.3;
+      if (delta < -0.05 || delta > allowed) jumped = true;
+      if (!jumped && !video.paused && !video.seeking && delta > 0) {
+        covered += Math.max(0, Math.min(video.currentTime, segment.end) - Math.max(previousTime, segment.start));
+      }
+      previousWallTime = now;
+      if (video.currentTime !== previousTime) { lastProgressAt = Date.now(); previousTime = video.currentTime; }
+      const timedOut = Date.now() - lastProgressAt > 30000 || Date.now() - startedAt > maxPreviewMs;
+      if (!video.isConnected || extractVideoId(video) !== videoId || timedOut || !getVideoPlayer(video)?.querySelector('.das-submission-menu')) {
         clearInterval(timer);
-        if (Date.now() - startedAt > 15000) showRequiredToast('未完成预览，请重新点击预览并保持播放器处于播放状态');
+        previewEvents.abort();
+        if (timedOut) showRequiredToast('预览暂停过久，请重新点击预览');
         return;
       }
       if (video.currentTime < segment.end - 0.15) return;
       clearInterval(timer);
+      previewEvents.abort();
+      if (jumped || covered < segment.end - segment.start - 0.3) {
+        showRequiredToast('预览中发生跳转或未完整播放，请重新预览');
+        return;
+      }
       const segments = [...(settings.localSegments?.[videoId] || [])];
       const target = segments.find((item) => item.createdAt === segment.createdAt && item.start === segment.start && item.end === segment.end);
-      if (target) target.previewed = true;
+      if (!target) return;
+      target.previewed = true;
       settings.localSegments = { ...(settings.localSegments || {}), [videoId]: segments };
-      await chrome.storage.local.set({ localSegments: settings.localSegments });
+      await DouyinStorage.saveDrafts(settings.localSegments);
       closeSubmissionMenu();
       openSubmissionMenu(video, videoId);
       showToast('片段预览完成');
     }, 150);
+    activePreviewTimer = timer;
   }
 
   async function submitPendingSegments(video, videoId, menu) {
@@ -727,10 +843,17 @@
     for (const segment of segments) {
       if ((segment.submissionStatus || 'pending') !== 'pending') continue;
       try {
-        const response = await fetch(`${apiBase}/v1/segments`, {
+        if (!segment.submissionRequestId) {
+          segment.submissionRequestId = crypto.randomUUID();
+          const current = settings.localSegments?.[videoId]?.find((item) => item.createdAt === segment.createdAt && item.start === segment.start && item.end === segment.end && item.category === segment.category);
+          if (!current || !current.previewed) throw new Error('草稿已在另一页面变化，请重新预览');
+          current.submissionRequestId = segment.submissionRequestId;
+          await DouyinStorage.saveDrafts(settings.localSegments);
+        }
+        const response = await fetchWithTimeout(`${apiBase}/v1/segments`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'X-Client-ID': settings.communityClientId },
-          body: JSON.stringify({ videoId, start: segment.start, end: segment.end, duration: video.duration, category: segment.category || 'sponsor', clientRequestId: crypto.randomUUID() }),
+          body: JSON.stringify({ videoId, start: segment.start, end: segment.end, duration: video.duration, category: segment.category || 'sponsor', clientRequestId: segment.submissionRequestId }),
         });
         if (!response.ok) throw new Error(communityErrorMessage(await responseErrorCode(response), '社区提交失败'));
         const payload = await response.json();
@@ -754,7 +877,7 @@
       }
     }
     const localSegments = { ...(settings.localSegments || {}) };
-    const remaining = segments.filter((segment) => !submittedSegments.has(segment));
+    const remaining = (settings.localSegments?.[videoId] || []).filter((item) => ![...submittedSegments].some((segment) => item.submissionRequestId === segment.submissionRequestId && item.start === segment.start && item.end === segment.end && item.category === segment.category));
     if (remaining.length) localSegments[videoId] = remaining;
     else delete localSegments[videoId];
     settings.localSegments = localSegments;
@@ -763,8 +886,9 @@
       const byId = new Map([...(cached?.segments || []), ...confirmedCommunitySegments].map((item) => [item.id || `${item.start}:${item.end}`, item]));
       setCommunityCache(videoId, { loadedAt: Date.now(), segments: [...byId.values()] });
     }
-    await chrome.storage.local.set({ localSegments });
+    await DouyinStorage.saveDrafts(localSegments);
     closeSubmissionMenu();
+    if (submitted) await notifyVideoChanged(videoId);
     renderPlayerControls();
     renderPreviewBar();
     if (submitted) showToast(`已提交 ${submitted} 个片段`);
@@ -800,7 +924,8 @@
   }
 
   function renderPreviewBar(video = getActiveVideo(), bar) {
-    if (!video) return;
+    if (stopped) return;
+    if (!video || document.hidden) return;
     const player = getVideoPlayer(video);
     bar ||= player?.querySelector('.das-preview-bar');
     if (!bar || !Number.isFinite(video.duration) || video.duration <= 0) return;
@@ -812,6 +937,9 @@
       items.push({ start: Math.min(draftStart, video.currentTime), end: Math.max(draftStart, video.currentTime), previewState: 'pending' });
     }
     items.sort((a, b) => (b.end - b.start) - (a.end - a.start));
+    const fingerprint = JSON.stringify([video.duration, items.map(({start,end,category,previewState})=>[start,end,category,previewState])]);
+    if (bar.dataset.fingerprint === fingerprint) return;
+    bar.dataset.fingerprint = fingerprint;
     bar.replaceChildren(...items.map((item) => {
       const segment = document.createElement('span');
       const category=item.category||'sponsor';
@@ -832,6 +960,8 @@
     const videoId = extractVideoId(video);
     if (!videoId) return;
     loadCommunitySegments(video);
+    // Submission is a calibration session: let the user watch the boundaries.
+    if (getVideoPlayer(video)?.querySelector('.das-submission-menu')) return;
     const now = video.currentTime;
     const localAvailable = settings.skipLocalSegments ? currentSegments(video) : [];
     const trustedCommunity = communitySegments(video).filter((segment) => segment.status === 'trusted');
@@ -892,8 +1022,8 @@
     const apiBase = normalizedApiBase();
     if (!apiBase || !settings.communityClientId) return;
     try {
-      const response = await fetch(`${apiBase}/v1/segments/${segment.id}/skips`, {
-        method:'POST', headers:{'X-Client-ID':settings.communityClientId},
+      const response = await fetchWithTimeout(`${apiBase}/v1/segments/${segment.id}/skips`, {
+        method:'POST', headers:{'X-Client-ID':settings.communityClientId}, priority:'low',
       });
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       log('已记录社区片段贡献', segment.id);
@@ -910,7 +1040,7 @@
       return;
     }
     try {
-      const response = await fetch(`${apiBase}/v1/segments/${segment.id}/votes`, {
+      const response = await fetchWithTimeout(`${apiBase}/v1/segments/${segment.id}/votes`, {
         method:'POST', headers:{'Content-Type':'application/json','X-Client-ID':settings.communityClientId}, body:JSON.stringify({vote}),
       });
       if (!response.ok) throw new Error(communityErrorMessage(await responseErrorCode(response), '反馈失败，请稍后重试'));
@@ -940,7 +1070,7 @@
       return;
     }
     try {
-      const response = await fetch(`${apiBase}/v1/segments/${segment.id}/reports`, {
+      const response = await fetchWithTimeout(`${apiBase}/v1/segments/${segment.id}/reports`, {
         method:'POST', headers:{'Content-Type':'application/json','X-Client-ID':settings.communityClientId}, body:JSON.stringify({reason}),
       });
       if (!response.ok) throw new Error(communityErrorMessage(await responseErrorCode(response), '举报失败，请稍后重试'));
@@ -953,17 +1083,12 @@
   }
 
   async function getContributorId() {
-    const synced = await chrome.storage.sync.get({ communityContributorId: '' });
-    if (/^[0-9a-f-]{16,64}$/i.test(synced.communityContributorId)) return synced.communityContributorId;
-    const legacy = await chrome.storage.local.get({ communityClientId: '' });
-    const id = /^[0-9a-f-]{16,64}$/i.test(legacy.communityClientId) ? legacy.communityClientId : crypto.randomUUID();
-    await chrome.storage.sync.set({ communityContributorId: id });
-    await chrome.storage.local.remove('communityClientId');
-    return id;
+    return await DouyinStorage.request('identity');
   }
 
-  (async () => {
+  void guarded(async () => {
     const stored = await chrome.storage.local.get(null);
+    DouyinStorage.observeDrafts(stored.localSegments);
     settings = { ...DEFAULTS, ...stored };
     if (!Object.hasOwn(stored, 'categoryModeSponsor')) {
       const legacyMode = ['auto', 'manual', 'disabled'].includes(stored.communitySkipMode) ? stored.communitySkipMode : 'auto';
@@ -990,9 +1115,23 @@
     showCommunityConsent();
   })();
 
-  chrome.storage.onChanged.addListener((changes, area) => {
+  function handleStorageChanged(changes, area) {
+    if (!contextAlive()) return;
     if (area !== 'local') return;
+    if (changes.localSegments) DouyinStorage.observeDrafts(changes.localSegments.newValue);
     for (const [key, change] of Object.entries(changes)) settings[key] = change.newValue;
+    const revisedVideoId = changes.communityRevision?.newValue?.videoId;
+    if (revisedVideoId) {
+      // Retain the confirmed markers until the fresh response arrives. Detach any
+      // pending request so an older response cannot overwrite the new revision.
+      const cached = communityCache.get(revisedVideoId);
+      const revision = changes.communityRevision.newValue;
+      const segments = (cached?.segments || []).filter((item)=>!revision.segmentId || item.id !== revision.segmentId);
+      if (revision.segment) segments.push({ ...revision.segment, source:'community' });
+      setCommunityCache(revisedVideoId, { segments, loadedAt: 0 });
+      const video = getActiveVideo();
+      if (video && extractVideoId(video) === revisedVideoId) void loadCommunitySegments(video);
+    }
     if (changes.communityConsentPrompted?.newValue === true) {
       clearTimeout(displayToast.timer);
       document.getElementById('das-toast')?.classList.remove('das-visible');
@@ -1009,9 +1148,11 @@
     }
     renderPlayerControls();
     renderPreviewBar();
-  });
+  }
+  chrome.storage.onChanged.addListener(handleStorageChanged);
 
-  const observer = new MutationObserver(() => {
+  const observer = new MutationObserver((records) => {
+    if (document.hidden || records.every((record) => record.target instanceof Element && record.target.closest('.das-player-controls, .das-preview-bar, .das-submission-menu, #das-toast'))) return;
     schedulePlayerControls();
     clearTimeout(observer.timer);
     observer.timer = setTimeout(() => {
@@ -1019,11 +1160,18 @@
     }, 180);
   });
   observer.observe(document.documentElement, { childList: true, subtree: true });
-  document.addEventListener('play', schedulePlayerControls, true);
-  document.addEventListener('loadedmetadata', schedulePlayerControls, true);
-  document.addEventListener('pointermove', schedulePlayerControls, { passive: true });
-  document.addEventListener('keydown', handleShortcut, true);
+  document.addEventListener('play', schedulePlayerControls, { capture: true, signal: lifecycle.signal });
+  document.addEventListener('loadedmetadata', schedulePlayerControls, { capture: true, signal: lifecycle.signal });
+  document.addEventListener('pointermove', schedulePlayerControls, { passive: true, signal: lifecycle.signal });
+  document.addEventListener('keydown', handleShortcut, { capture: true, signal: lifecycle.signal });
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) { schedulePlayerControls(); renderPreviewBar(); }
+  }, { signal: lifecycle.signal });
+  window.addEventListener('pagehide', (event) => { if (!event.persisted) teardown(); }, { signal: lifecycle.signal });
   setInterval(checkLocalSegments, 250);
-  setInterval(schedulePlayerControls, 300);
-  setInterval(renderPreviewBar, 300);
+  setInterval(() => {
+    if (document.hidden) return;
+    schedulePlayerControls();
+    renderPreviewBar();
+  }, 600);
 })();
