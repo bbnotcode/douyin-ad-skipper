@@ -81,6 +81,7 @@
   let activePreviewTimer = null;
   let activePreviewEvents = null;
   let submissionReturnFocus = null;
+  let pendingTimingAdjustment = null;
   DouyinStorage.onSaved((drafts, error) => {
     settings.localSegments = drafts;
     if (error && !stopped) showRequiredToast(error);
@@ -640,7 +641,7 @@
       }
       if (action === 'adjust') {
         const button = event.target.closest('button');
-        await adjustPendingSegment(video, videoId, pending[Number(button.dataset.previewIndex)], button.dataset.field, Number(button.dataset.delta));
+        queueTimingAdjustment(video, videoId, pending[Number(button.dataset.previewIndex)], button.dataset.field, Number(button.dataset.delta));
       }
       if (action === 'frame-step') {
         const button = event.target.closest('button');
@@ -716,6 +717,18 @@
     renderPlayerControls();
     renderPreviewBar();
     showToast(`已删除片段 · ${formatTime(removed.start)}–${formatTime(removed.end)}`);
+  }
+
+  function queueTimingAdjustment(video, videoId, segment, field, delta) {
+    const apply = () => adjustPendingSegment(video, videoId, segment, field, delta);
+    // Recompute each click against the previous acknowledged draft. If a save
+    // fails, drop that burst's remaining clicks rather than replay on a changed draft.
+    const operation = pendingTimingAdjustment ? pendingTimingAdjustment.then(apply) : apply();
+    pendingTimingAdjustment = operation;
+    const release = () => {
+      if (pendingTimingAdjustment === operation) pendingTimingAdjustment = null;
+    };
+    void operation.then(release, release);
   }
 
   async function adjustPendingSegment(video, videoId, segment, field, delta) {

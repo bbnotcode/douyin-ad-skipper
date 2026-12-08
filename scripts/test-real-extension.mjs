@@ -51,19 +51,52 @@ try {
   await Promise.all([
     one.click('[data-menu-action="toggle-editor"]'),two.click('[data-menu-action="toggle-editor"]'),
   ]);
-  await one.click('[data-menu-action="adjust"][data-field="start"][data-delta="-0.1"]');
+  // Send both clicks in one task, before the first storage reply can arrive.
+  await one.evaluate(()=>{
+    window.draftConflictToasts=[];
+    const observer=new MutationObserver(()=>{
+      const toast=document.querySelector('#das-toast')?.textContent||'';
+      if(toast.includes('另一页面'))window.draftConflictToasts.push(toast);
+    });
+    observer.observe(document.body,{childList:true,subtree:true,characterData:true});
+    const adjust=document.querySelector('[data-menu-action="adjust"][data-field="start"][data-delta="-0.1"]');
+    adjust.click();
+    adjust.click();
+  });
+  await one.waitForFunction(()=>document.querySelector('[data-menu-action="seek-boundary"][data-field="start"]')?.textContent==='0:09.8');
+  assert.deepEqual(await one.evaluate(()=>window.draftConflictToasts),[]);
   await two.bringToFront();
-  await two.waitForFunction(()=>document.querySelector('.das-preview-segment')?.title.includes('0:09.9'));
-  assert.equal((await worker.evaluate(async()=> (await chrome.storage.local.get('localSegments')).localSegments))[videoId][0].start,9.9);
+  await two.waitForFunction(()=>document.querySelector('.das-preview-segment')?.title.includes('0:09.8'));
+  assert.equal((await worker.evaluate(async()=> (await chrome.storage.local.get('localSegments')).localSegments))[videoId][0].start,9.8);
   // Actual extension pages send real runtime messages concurrently to the worker.
   const otherOptions=await context.newPage();otherOptions.on('pageerror',error=>errors.push(error.message));
   await otherOptions.goto(`chrome-extension://${extensionId}/options.html#segments`);
+  // Two genuinely competing stale edits must still not overwrite each other.
+  const conflictVideoId='7669344658548047312';
+  const original={start:10,end:20,createdAt:2,category:'sponsor',previewed:false};
+  await worker.evaluate(async({conflictVideoId,original})=>{
+    const {localSegments}=await chrome.storage.local.get('localSegments');
+    await chrome.storage.local.set({localSegments:{...localSegments,[conflictVideoId]:[original]}});
+  },{conflictVideoId,original});
+  const competing=await Promise.all([options,otherOptions].map((page,index)=>page.evaluate(({conflictVideoId,original,start})=>
+    chrome.runtime.sendMessage({type:'das-storage',action:'drafts',changes:[{videoId:conflictVideoId,key:String(original.createdAt),before:original,after:{...original,start}}]}),
+  {conflictVideoId,original,start:[9.9,10.1][index]})));
+  assert.equal(competing.filter(result=>result.ok).length,1);
+  assert.match(competing.find(result=>!result.ok).error,/另一页面/);
+  const winningStart=competing[0].ok?9.9:10.1;
+  await worker.evaluate(async({conflictVideoId})=>{
+    const {localSegments}=await chrome.storage.local.get('localSegments');
+    const winner=localSegments[conflictVideoId][0].start;
+    delete localSegments[conflictVideoId];
+    await chrome.storage.local.set({localSegments});
+    return winner;
+  },{conflictVideoId}).then(start=>assert.equal(start,winningStart));
   const results=await Promise.all(Array.from({length:20},(_,index)=>(index%2?options:otherOptions).evaluate(()=>chrome.runtime.sendMessage({type:'das-storage',action:'skip',change:1}))));
   assert.ok(results.every(result=>result.ok));
   assert.equal(await options.evaluate(async()=> (await chrome.storage.local.get('skippedCount')).skippedCount),20);
   const identities=await Promise.all([options,otherOptions].map(page=>page.evaluate(()=>chrome.runtime.sendMessage({type:'das-storage',action:'identity'}))));
   assert.equal(identities[0].value,identities[1].value);
-  const backup={format:'douyin-ad-skipper-backup',settings:{},localSegments:{[videoId]:[{start:9.9,end:20,category:'sponsor',createdAt:9,previewed:true},{start:30,end:40,category:'sponsor',createdAt:1,previewed:false}]}};
+  const backup={format:'douyin-ad-skipper-backup',settings:{},localSegments:{[videoId]:[{start:9.8,end:20,category:'sponsor',createdAt:9,previewed:true},{start:30,end:40,category:'sponsor',createdAt:1,previewed:false}]}};
   for(let index=0;index<2;index++){
     await options.locator('#importFile').setInputFiles({name:'test-backup.json',mimeType:'application/json',buffer:Buffer.from(JSON.stringify(backup))});
     await options.waitForFunction((text)=>document.querySelector('#optionsToast').textContent.includes(text),index===0?'新增 1 段':'新增 0 段');
@@ -80,7 +113,7 @@ try {
   await options.evaluate(()=>chrome.runtime.reload()).catch(error=>{if(!/context|closed|destroyed/i.test(error.message))throw error;});
   await Promise.all([one,two].map(page=>page.waitForFunction(()=>!document.querySelector('.das-player-controls'))));
   assert.deepEqual(errors,[]);
-  console.log('真实扩展隔离世界、跨页存储、键盘关闭、重复导入及后台重启/重载清理验证通过');
+  console.log('真实扩展隔离世界、连续微调及跨页冲突、键盘关闭、重复导入及后台重启/重载清理验证通过');
 } finally {
   if(context)await context.close();
   await rm(profile,{recursive:true,force:true});
