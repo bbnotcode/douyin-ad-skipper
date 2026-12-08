@@ -79,10 +79,18 @@ try {
     const {localSegments}=await chrome.storage.local.get('localSegments');
     await chrome.storage.local.set({localSegments:{...localSegments,[conflictVideoId]:[original]}});
   },{conflictVideoId,original});
-  const competing=await Promise.all([options,otherOptions].map((page,index)=>page.evaluate(({conflictVideoId,original,start})=>
-    chrome.runtime.sendMessage({type:'das-storage',action:'drafts',changes:[{videoId:conflictVideoId,key:String(original.createdAt),before:original,after:{...original,start}}]}),
-  {conflictVideoId,original,start:[9.9,10.1][index]})));
-  assert.equal(competing.filter(result=>result.ok).length,1);
+  const conflictTabs=[options,otherOptions];
+  // Capture the actual stored snapshot in both tabs before either sends a write.
+  await Promise.all(conflictTabs.map(page=>page.evaluate(async(videoId)=>{
+    window.conflictBaseline=(await chrome.storage.local.get('localSegments')).localSegments[videoId][0];
+  },conflictVideoId)));
+  const competing=await Promise.all(conflictTabs.map((page,index)=>page.evaluate(({videoId,start})=>{
+    const before=window.conflictBaseline;
+    return chrome.runtime.sendMessage({type:'das-storage',action:'drafts',changes:[
+      {videoId,key:String(before.createdAt),before,after:{...before,start}},
+    ]});
+  },{videoId:conflictVideoId,start:[9.9,10.1][index]})));
+  assert.equal(competing.filter(result=>result.ok).length,1,JSON.stringify(competing));
   assert.match(competing.find(result=>!result.ok).error,/另一页面/);
   const winningStart=competing[0].ok?9.9:10.1;
   await worker.evaluate(async({conflictVideoId})=>{
