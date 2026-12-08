@@ -51,6 +51,7 @@ try {
   await Promise.all([
     one.click('[data-menu-action="toggle-editor"]'),two.click('[data-menu-action="toggle-editor"]'),
   ]);
+  await one.bringToFront();
   // Send both clicks in one task, before the first storage reply can arrive.
   await one.evaluate(()=>{
     window.draftConflictToasts=[];
@@ -63,7 +64,7 @@ try {
     adjust.click();
     adjust.click();
   });
-  await one.waitForFunction(()=>document.querySelector('[data-menu-action="seek-boundary"][data-field="start"]')?.textContent==='0:09.8');
+  await one.waitForFunction(()=>document.querySelector('.das-segment-editor [data-menu-action="seek-boundary"][data-field="start"]')?.textContent==='0:09.8');
   assert.deepEqual(await one.evaluate(()=>window.draftConflictToasts),[]);
   await two.bringToFront();
   await two.waitForFunction(()=>document.querySelector('.das-preview-segment')?.title.includes('0:09.8'));
