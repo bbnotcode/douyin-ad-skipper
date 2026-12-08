@@ -60,6 +60,7 @@
         </div>
         <div class="panel contribution-summary"><span id="contributionHealth">目前没有争议投稿</span><p>修改云端片段会清空其旧投票与帮助统计，确保反馈只对应最新时间范围；撤回后将立即停止向其他用户分发。</p></div>
         <div id="contributionList" class="contribution-list"></div>
+        <div class="toolbar"><span id="contributionLoadStatus" role="status" aria-live="polite"></span><button id="loadMoreContributions" class="secondary-button compact-button" hidden>加载更多投稿</button></div>
       </section>
 
       <section class="page" data-page="behavior">
@@ -144,6 +145,8 @@
     </form>
   </dialog>
   <div id="optionsToast" role="status"></div>
+  <script src="community-client.js"></script>
+  <script src="storage-client.js"></script>
   <script src="options.js"></script>
 </body>
 </html>

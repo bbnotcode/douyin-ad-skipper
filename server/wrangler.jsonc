@@ -1,15 +1,16 @@
 {
-  "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "douyin-ad-skipper-api",
-  "main": "src/index.ts",
-  "compatibility_date": "2026-08-05",
-  "d1_databases": [
-    {
-      "binding": "DB",
-      "database_name": "douyin-ad-skipper"
-    }
-  ],
-  "observability": {
-    "enabled": true
-  }
+	"$schema": "node_modules/wrangler/config-schema.json",
+	"name": "douyin-ad-skipper-api",
+	"main": "src/index.ts",
+	"compatibility_date": "2026-08-05",
+	"d1_databases": [
+		{
+			"binding": "DB",
+			"database_name": "douyin-ad-skipper",
+			"database_id": "e8f32086-b4bc-4ebd-ba0f-0b7f9f74c435"
+		}
+	],
+	"observability": {
+		"enabled": true
+	}
 }

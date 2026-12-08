@@ -8,6 +8,7 @@ assert.ok(process.argv[2], '请提供解压后的扩展目录');
 const rootUrl = pathToFileURL(`${root}/`);
 const manifest = JSON.parse(await readFile(new URL('manifest.json', rootUrl), 'utf8'));
 const required = new Set([
+  manifest.background?.service_worker,
   manifest.action?.default_popup,
   manifest.options_ui?.page,
   ...Object.values(manifest.icons || {}),

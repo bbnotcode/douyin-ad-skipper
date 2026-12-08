@@ -1,0 +1,16 @@
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import vm from 'node:vm';
+const source=await readFile(new URL('../options.js',import.meta.url),'utf8');
+const fn=source.match(/function mergeImportedSegments\([\s\S]*?\n\}/)[0];
+const scope={};vm.runInNewContext(`${fn};globalThis.merge=mergeImportedSegments`,scope);
+const old={start:10,end:20,createdAt:1,previewed:false,category:'sponsor'};
+const incoming=[{...old,createdAt:10,previewed:true},{start:30,end:40,createdAt:1,category:'sponsor'},{start:30,end:40,createdAt:3,category:'sponsor'},{start:10,end:20,createdAt:1,category:'interaction'}];
+const first=scope.merge([old],incoming);
+assert.equal(first.added,2);assert.equal(first.duplicates,2);assert.equal(first.segments.length,3);
+assert.equal(first.segments.find(item=>item.category==='sponsor'&&item.start===10).previewed,false,'重复导入不得覆盖本地预览状态');
+assert.equal(new Set(first.segments.map(item=>item.createdAt)).size,3,'新草稿身份不得与已有草稿冲突');
+const second=scope.merge(first.segments,incoming);
+assert.equal(second.added,0);assert.equal(second.duplicates,4);
+assert.equal(second.segments.length,3);
+console.log('备份重复导入、分类区别及草稿身份碰撞测试通过');

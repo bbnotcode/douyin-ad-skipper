@@ -161,12 +161,34 @@ async function getMySegments(request: Request, env: Env): Promise<Response> {
   if (identity === null) return json({ error: 'writes_not_configured' }, 503);
   if (!identity) return json({ error: 'invalid_client_id' }, 400);
   await migrateLegacyIdentity(request, env, identity);
+  const url = new URL(request.url);
+  // Existing clients without pagination retain their previous 500-row response.
+  const limit = url.searchParams.has('limit') ? Math.min(100, Math.max(1, Number(url.searchParams.get('limit')))) : 500;
+  if (!Number.isInteger(limit)) return json({ error: 'invalid_pagination' }, 400);
+  let cursorTime = '', cursorId = '';
+  const encodedCursor = url.searchParams.get('cursor');
+  if (encodedCursor) {
+    try {
+      if (encodedCursor.length > 256) throw new Error('invalid cursor');
+      const cursor: unknown = JSON.parse(atob(encodedCursor));
+      if (!Array.isArray(cursor) || cursor.length !== 2 || typeof cursor[0] !== 'string' || !Number.isFinite(Date.parse(cursor[0])) || typeof cursor[1] !== 'string' || !/^[a-z0-9_-]{1,80}$/i.test(cursor[1])) throw new Error('invalid cursor');
+      [cursorTime, cursorId] = cursor;
+    } catch { return json({ error: 'invalid_pagination' }, 400); }
+  }
   const result = await env.DB.prepare(`
     SELECT id, video_id, start_ms, end_ms, duration_ms, category, status, upvotes, downvotes, created_at, updated_at
     FROM segments WHERE submitter_hash = ? AND status != 'rejected'
-    ORDER BY created_at DESC LIMIT 500
-  `).bind(identity).all<SegmentRow>();
-  const contributedMs = result.results.reduce((sum, row) => sum + Math.max(0, row.end_ms - row.start_ms), 0);
+      AND (? = '' OR created_at < ? OR (created_at = ? AND id < ?))
+    ORDER BY created_at DESC, id DESC LIMIT ?
+  `).bind(identity, cursorTime, cursorTime, cursorTime, cursorId, limit + 1).all<SegmentRow>();
+  const rows = result.results.slice(0, limit);
+  const last = rows.at(-1);
+  const totals = await env.DB.prepare(`
+    SELECT COUNT(*) AS submitted_count, COALESCE(SUM(MAX(0, end_ms - start_ms)), 0) AS contributed_ms,
+      COALESCE(SUM(upvotes), 0) AS upvotes, COALESCE(SUM(downvotes), 0) AS downvotes,
+      COALESCE(SUM(CASE WHEN status = 'disputed' THEN 1 ELSE 0 END), 0) AS disputed_count
+    FROM segments WHERE submitter_hash = ? AND status != 'rejected'
+  `).bind(identity).first<{ submitted_count: number; contributed_ms: number; upvotes: number; downvotes: number; disputed_count: number }>();
   const impact = await env.DB.prepare(`
     SELECT COUNT(*) AS skip_count, COUNT(DISTINCT skips.viewer_hash) AS helped_people,
       COALESCE(SUM(skips.seconds_saved), 0) AS seconds_saved
@@ -175,16 +197,17 @@ async function getMySegments(request: Request, env: Env): Promise<Response> {
     WHERE segments.submitter_hash = ? AND segments.status != 'rejected'
   `).bind(identity).first<{ skip_count: number; helped_people: number; seconds_saved: number }>();
   return json({
-    segments: result.results.map((row) => segmentJson(row)),
+    segments: rows.map((row) => segmentJson(row)),
+    nextCursor: result.results.length > limit && last ? btoa(JSON.stringify([last.created_at, last.id])) : null,
     stats: {
-      submittedCount: result.results.length,
-      contributedSeconds: contributedMs / 1000,
+      submittedCount: Number(totals?.submitted_count || 0),
+      contributedSeconds: Number(totals?.contributed_ms || 0) / 1000,
       skipCount: Number(impact?.skip_count || 0),
       helpedPeople: Number(impact?.helped_people || 0),
       secondsSaved: Number(impact?.seconds_saved || 0),
-      receivedUpvotes: result.results.reduce((sum, row) => sum + Number(row.upvotes || 0), 0),
-      receivedDownvotes: result.results.reduce((sum, row) => sum + Number(row.downvotes || 0), 0),
-      disputedCount: result.results.filter((row) => row.status === 'disputed').length,
+      receivedUpvotes: Number(totals?.upvotes || 0),
+      receivedDownvotes: Number(totals?.downvotes || 0),
+      disputedCount: Number(totals?.disputed_count || 0),
     },
   });
 }
@@ -373,7 +396,7 @@ export default {
     if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
     const url = new URL(request.url), path = url.pathname;
     try {
-      if (request.method === 'GET' && path === '/health') return json({ ok: true, service: 'douyin-ad-skipper-api', version: 4 });
+      if (request.method === 'GET' && path === '/health') return json({ ok: true, service: 'douyin-ad-skipper-api', version: 5 });
       const videoMatch = path.match(/^\/v1\/videos\/(\d+)\/segments$/);
       if (request.method === 'GET' && videoMatch) return getSegments(videoMatch[1], env);
       const videoHashMatch = path.match(/^\/v1\/videos\/by-hash\/([0-9a-f]{64})\/segments$/i);
